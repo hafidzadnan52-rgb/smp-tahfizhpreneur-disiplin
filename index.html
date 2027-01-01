@@ -3,7 +3,7 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SMP Tahfizh Preneur · Pencatatan Pelanggaran · v2026.10.22</title>
+    <title>SMP Tahfizh Preneur · Pencatatan Pelanggaran · v2027.01.01</title>
     <!-- App identity / favicon / PWA -->
     <link rel="icon" type="image/png" sizes="192x192" href="./icon-192.png?v=6" />
     <link rel="shortcut icon" type="image/png" href="./icon-192.png?v=6" />
@@ -2522,7 +2522,7 @@
                 <div class="login-value-item"><span class="login-value-icon"><i class="fas fa-users"></i></span>Mandiri<br>&amp; Kreatif</div>
                 <div class="login-value-item"><span class="login-value-icon"><i class="fas fa-heart"></i></span>Bermanfaat<br>untuk Umat</div>
             </div>
-            <div class="login-footer">© 2026 SMP TahfizhPreneur Cahaya Qur'an<br>Sistem Kesiswaan v2026.10.22</div>
+            <div class="login-footer">© 2026 SMP TahfizhPreneur Cahaya Qur'an<br>Sistem Kesiswaan v2027.01.01</div>
         </div>
     </div>
 
@@ -4580,15 +4580,113 @@
                 loadAbsensiRekap(); }
         }
 
+        // ============================================================
+        // RINGKASAN POIN UNTUK APLIKASI AMALIYAH HARIAN
+        // Aplikasi siswa hanya membaca poinSiswa/{nis} (ringkasan satu siswa), bukan seluruh
+        // data violations/rewards. Nama guru, catatan, dan konsekuensi sengaja tidak ikut dikirim.
+        // Hanya siswa yang datanya berubah yang ditulis ulang.
+        // ============================================================
+        const POIN_MAX_ITEM = 50;
+        let _poinSiap = {}, _poinHash = null, _poinTimer = null, _poinGagal = false;
+
+        function poinHash(str) {
+            let h = 5381;
+            for (let i = 0; i < str.length; i++) h = ((h << 5) + h + str.charCodeAt(i)) | 0;
+            return (h >>> 0).toString(36) + '-' + str.length;
+        }
+
+        function buildRingkasanPoin() {
+            const out = {}, maps = {};
+            Object.keys(siswaCache || {}).forEach(nis => {
+                out[nis] = { ringanSedang: 0, berat: 0, kebaikan: 0, efektif: 0, bulan: {} };
+                maps[nis] = new Map();
+            });
+            const add = (r, jenis) => {
+                const o = r && out[r.nis];
+                if (!o) return;
+                const poin = Number(r.poin) || 0, tgl = String(r.tanggal || '');
+                if (jenis === 'k') o.kebaikan += poin;
+                else if (r.kategori === 'berat') o.berat += poin;
+                else if (r.kategori === 'ringan' || r.kategori === 'sedang') o.ringanSedang += poin;
+                else return;
+                if (r.isMoneyReward) return;
+                if (/^\d{4}-\d{2}/.test(tgl)) {
+                    const b = o.bulan[tgl.slice(0, 7)] = o.bulan[tgl.slice(0, 7)] || { p: 0, k: 0 };
+                    b[jenis] += poin;
+                }
+                const nama = String((jenis === 'k' ? r.bentuk : r.pelanggaran) || '').trim() || '(tanpa keterangan)';
+                const key = [jenis, tgl, nama, r.kategori].join('|');
+                const it = maps[r.nis].get(key) || { jenis, nama, kategori: r.kategori || '', tanggal: tgl, kali: 0, poin: 0 };
+                it.kali += 1; it.poin += poin;
+                maps[r.nis].set(key, it);
+            };
+            Object.values(violationsCache || {}).forEach(r => add(r, 'p'));
+            Object.values(rewardsCache || {}).forEach(r => add(r, 'k'));
+            Object.keys(out).forEach(nis => {
+                const o = out[nis];
+                o.efektif = Math.max(0, o.ringanSedang - o.kebaikan) + o.berat; // sama dengan getStudentStats
+                const semua = Array.from(maps[nis].values()).sort((a, b) =>
+                    b.tanggal.localeCompare(a.tanggal) || a.jenis.localeCompare(b.jenis) || a.nama.localeCompare(b.nama));
+                o.item = semua.slice(0, POIN_MAX_ITEM);
+                o.jumlahItem = semua.length;
+            });
+            return out;
+        }
+
+        function jadwalkanKirimPoin(sumber) {
+            if (sumber) _poinSiap[sumber] = true;
+            // Tunggu ketiga data termuat, supaya ringkasan tidak pernah terkirim kosong atau setengah jadi
+            if (!_poinSiap.violations || !_poinSiap.rewards || !_poinSiap.siswa) return;
+            clearTimeout(_poinTimer);
+            _poinTimer = setTimeout(kirimRingkasanPoin, 400);
+        }
+
+        function kirimRingkasanPoin() {
+            if (!_poinHash) {
+                db.ref('poinSiswa').once('value').then(snap => {
+                    _poinHash = {};
+                    Object.entries(snap.val() || {}).forEach(([nis, v]) => { _poinHash[nis] = (v && v.hash) || '-'; });
+                    jadwalkanKirimPoin();
+                }).catch(laporGagalPoin);
+                return;
+            }
+            const data = buildRingkasanPoin(), updates = {}, baru = {};
+            Object.keys(data).forEach(nis => {
+                const h = poinHash(JSON.stringify(data[nis]));
+                if (_poinHash[nis] === h) return;
+                updates['poinSiswa/' + nis] = Object.assign({}, data[nis], { hash: h, diperbarui: Date.now() });
+                baru[nis] = h;
+            });
+            Object.keys(_poinHash).forEach(nis => { if (!data[nis]) { updates['poinSiswa/' + nis] = null; baru[nis] = undefined; } });
+            if (!Object.keys(updates).length) return;
+            const lama = {};
+            Object.keys(baru).forEach(nis => { lama[nis] = _poinHash[nis];
+                if (baru[nis]) _poinHash[nis] = baru[nis]; else delete _poinHash[nis]; });
+            const tabel = _poinHash;
+            db.ref().update(updates).then(() => { _poinGagal = false; }).catch(err => {
+                Object.keys(lama).forEach(nis => { if (tabel[nis] === baru[nis]) { if (lama[nis]) tabel[nis] = lama[nis]; else delete tabel[nis]; } });
+                laporGagalPoin(err);
+            });
+        }
+
+        function laporGagalPoin(err) {
+            console.error('Ringkasan poin untuk Amaliyah Harian gagal dikirim:', err);
+            if (_poinGagal) return;
+            _poinGagal = true;
+            if (isAdmin()) showToast('Poin belum terkirim ke Amaliyah Harian: ' + err.message, 'error');
+        }
+
         function setupRealtimeListeners() {
             if (listenersAttached) return;
             listenersAttached = true;
             db.ref('violations').on('value', (snap) => { violationsCache = snap.val() || {};
                 refreshActivePage();
-                checkNewViolations(); });
+                checkNewViolations();
+                jadwalkanKirimPoin('violations'); });
             db.ref('rewards').on('value', (snap) => { rewardsCache = snap.val() || {};
                 refreshActivePage();
-                checkNewRewards(); });
+                checkNewRewards();
+                jadwalkanKirimPoin('rewards'); });
             db.ref('siswa').on('value', (snap) => {
                 let data = snap.val();
                 if (!data) { const obj = {};
@@ -4597,6 +4695,7 @@
                 siswaCache = data;
                 populateSiswaDatalist();
                 refreshActivePage();
+                jadwalkanKirimPoin('siswa');
             });
             db.ref('violationTypes').on('value', (snap) => {
                 violationTypesCache = snap.val() || {};
@@ -4684,6 +4783,7 @@
         function detachRealtimeListeners() {
             _vInit = false; _rInit = false;
             listenersAttached = false;
+            clearTimeout(_poinTimer); _poinSiap = {}; _poinHash = null; _poinGagal = false;
             ['violations', 'rewards', 'siswa', 'violationTypes', 'rewardTypes', 'users', 'guru', 'passwordHistory',
                 'notifications', 'moneyRewardRules', 'feedback', 'bk', 'userProfiles', 'lates', 'absensi',
                 'settings/spThresholds', 'settings/lateLetterThreshold', 'settings/kebaikanThresholds', 'settings/waNotifThresholds',
